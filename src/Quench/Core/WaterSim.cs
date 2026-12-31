@@ -19,11 +19,9 @@ namespace Quench.Core
         /// <summary>Shoves flatten out towards this, m/s2: the surface leans about 22 degrees, plus the swing past it.</summary>
         private const float MostPull = 4f;
 
-        /// <summary>Part of critical damping: a swing or two and it is calm.</summary>
-        private const float Damping = 0.21f;
-
         private const float WaveRate = 34f, WaveDamping = 0.2f;
 
+        private readonly Cavity _cavity;
         private bool _started;
         private Vector3 _position, _smooth, _smoothSpeed, _pull;
         private Vector3 _up = Vector3.UnitY, _upSpeed;
@@ -38,6 +36,11 @@ namespace Quench.Core
 
         /// <summary>How much is still moving; small enough means the water has come to rest.</summary>
         internal float Unrest { get; private set; }
+
+        internal WaterSim(Cavity cavity)
+        {
+            _cavity = cavity;
+        }
 
         internal void Reset()
         {
@@ -71,12 +74,12 @@ namespace Quench.Core
 
             // across the body when it stands (1.84 is the first zero of J1'), end to end when it lies down
             float lying = 1f - axis.Y * axis.Y;
-            float across = 1.84f / Cavity.BodyRadius, along = MathF.PI / (Cavity.Mouth - Cavity.Bottom);
+            float across = 1.84f / _cavity.BodyRadius, along = MathF.PI / (_cavity.Mouth - _cavity.Bottom);
             float deep = MathF.Max(fill, 0.03f);
-            float standing = across * MathF.Tanh(across * deep * 0.24f), flat = along * MathF.Tanh(along * deep * 0.08f);
+            float standing = across * MathF.Tanh(across * deep * _cavity.Depth), flat = along * MathF.Tanh(along * deep * _cavity.LyingDepth);
             float rate = standing + (flat - standing) * lying;
             float empty = 1f - fill;
-            float still = strength <= 0.001f ? 1f : Damping + 0.25f * empty * empty;
+            float still = strength <= 0.001f ? 1f : _cavity.Damping + 0.25f * empty * empty;
             float upright = 1f - lying;
             Vector3 side = Perpendicular(axis);
             Vector3 other = Vector3.Cross(axis, side);

@@ -19,9 +19,9 @@ namespace Quench.Game
         }
 
         [HideFromIl2Cpp]
-        internal void Add(GameObject root, Component owner, Item item, bool hands)
+        internal void Add(Kind kind, GameObject root, Component owner, Item item, Where where)
         {
-            MeshRenderer body = Bottle.FindBody(root);
+            MeshRenderer body = Bottle.FindBody(root, kind, where);
             if (body == null)
             {
                 return;
@@ -35,7 +35,7 @@ namespace Quench.Game
                     Remove(i);
                 }
             }
-            _bottles.Add(new Bottle(root, owner, body, item, hands));
+            _bottles.Add(new Bottle(kind, root, owner, body, item, where));
         }
 
         /// <summary>The bottle just added for this controller is about to be drunk from.</summary>
@@ -48,6 +48,13 @@ namespace Quench.Game
                 bottle.Drink(item, amount);
             }
         }
+
+        /// <summary>The bottle this controller has in the hands, or null.</summary>
+        [HideFromIl2Cpp]
+        internal Bottle InHands(Component owner) => _bottles.Find(b => b.InHands && b.OwnedBy(owner));
+
+        [HideFromIl2Cpp]
+        internal Bottle InHands(Item item) => _bottles.Find(b => b.Holds(item));
 
         public void LateUpdate()
         {
@@ -71,7 +78,7 @@ namespace Quench.Game
                     {
                         Remove(i);
                     }
-                    else if (on && (loose || !bottle.IsLoose) && !bottle.Hidden)
+                    else if (on && bottle.KindOn && (loose || !bottle.IsLoose) && !bottle.Hidden)
                     {
                         bottle.Update(_looks, eye, dt);
                     }

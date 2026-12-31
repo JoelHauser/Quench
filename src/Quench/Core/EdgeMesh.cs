@@ -13,31 +13,36 @@ namespace Quench.Core
         /// <summary>From the cavity (which already leaves a gap) into the 1.4 mm wall: never outside the plastic.</summary>
         private const float IntoWall = 0.0011f;
 
-        internal static readonly Vector3[] Points;
-        internal static readonly Vector3[] Normals;
-        internal static readonly int[] Triangles;
+        internal readonly Vector3[] Points;
+        internal readonly Vector3[] Normals;
+        internal readonly int[] Triangles;
 
         /// <summary>X: 1 facing the eye, 0 edge on.</summary>
-        internal readonly Vector2[] Facing = new Vector2[Points.Length];
+        internal readonly Vector2[] Facing;
+
+        private readonly float[] _outline;
 
         private Vector3 _lastEye = new Vector3(float.MaxValue);
 
-        static EdgeMesh()
+        internal EdgeMesh(Cavity cavity)
         {
-            int rings = Cavity.Rings, n = 0;
+            int rings = cavity.Rings, n = 0;
             Points = new Vector3[rings * Segments];
             Normals = new Vector3[rings * Segments];
             Triangles = new int[(rings - 1) * Segments * 6];
+            Facing = new Vector2[Points.Length];
+            _outline = new float[Points.Length];
             for (int i = 0; i < rings; i++)
             {
                 int a = Math.Max(0, i - 1), b = Math.Min(rings - 1, i + 1);
-                float dz = Cavity.RingZ(b) - Cavity.RingZ(a), dr = Cavity.RingRadius(b) - Cavity.RingRadius(a);
-                float radius = Cavity.RingRadius(i) + IntoWall;
+                float dz = cavity.RingZ(b) - cavity.RingZ(a), dr = cavity.RingRadius(b) - cavity.RingRadius(a);
+                float radius = cavity.RingRadius(i) + IntoWall;
                 for (int s = 0; s < Segments; s++)
                 {
                     float angle = MathF.Tau * s / Segments, cos = MathF.Cos(angle), sin = MathF.Sin(angle);
-                    Points[i * Segments + s] = new Vector3(cos * radius, sin * radius, Cavity.RingZ(i));
+                    Points[i * Segments + s] = new Vector3(cos * radius, sin * radius, cavity.RingZ(i));
                     Normals[i * Segments + s] = Vector3.Normalize(new Vector3(cos * dz, sin * dz, -dr));
+                    _outline[i * Segments + s] = cavity.OutlineAt(cavity.RingZ(i));
                     if (i + 1 < rings)
                     {
                         int p = i * Segments + s, q = i * Segments + (s + 1) % Segments, r = p + Segments, t = q + Segments;
@@ -62,9 +67,7 @@ namespace Quench.Core
             {
                 Vector3 to = eye - Points[i];
                 float facing = Vector3.Dot(to, Normals[i]) / MathF.Max(to.Length(), 1e-5f);
-                // the real foot is ribbed and stands outside this hull: an outline there would be a second, false one
-                float body = Math.Clamp((Points[i].Z + 0.128f) / 0.02f, 0f, 1f);
-                Facing[i] = new Vector2(1f - (1f - Math.Clamp(facing, 0f, 1f)) * body, 0.5f);
+                Facing[i] = new Vector2(1f - (1f - Math.Clamp(facing, 0f, 1f)) * _outline[i], 0.5f);
             }
             return true;
         }

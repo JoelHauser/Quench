@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using Quench.Core;
+using EFT.UI.WeaponModding;
 using EFT.InventoryLogic;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
@@ -9,11 +10,11 @@ using Numerics = System.Numerics;
 
 namespace Quench.Game
 {
-    /// <summary>One bottle in the world: its vanilla renderer with the clear look, and the plastic and water added under it.</summary>
+    internal enum Where { Hands, Loose, Inspected }
+
+    /// <summary>One bottle in the world, or in the inspect window: its vanilla renderer with the clear look, and the plastic and water added under it.</summary>
     internal sealed class Bottle
     {
-        private const string WaterBottle = "5448fee04bdc2dbc018b4567";
-        private const string BodyName = "item_water_bottle_LOD0";
         private const string PartPrefix = "Quench ";
 
         /// <summary>How much of the cavity a new bottle fills: the water line is just under the neck.</summary>
@@ -22,21 +23,29 @@ namespace Quench.Game
         /// <summary>Further away than this the water can't be made out.</summary>
         private const float LooseRange = 12f;
 
+        private readonly Kind _kind;
         private readonly GameObject _root;
         private readonly Component _owner;
         private readonly MeshRenderer _body;
         private readonly Transform _place;
         private readonly Material _original;
         private readonly FoodDrinkComponent _drink;
-        private readonly bool _hands;
+        private readonly Where _where;
+        private readonly WeaponPreview _preview;
 
-        private readonly WaterSim _sim = new WaterSim();
-        private readonly WaterLevel _level = new WaterLevel();
-        
+        private readonly WaterSim _sim;
+        private readonly WaterLevel _level;
+
+        /// <summary>Where the shape's origin is in the model's space.</summary>
+        private readonly Vector3 _offset;
+        private readonly bool _turned;
+
+        private float _startedAt = float.MaxValue;
+
         // only while it is clear: a raid can have dozens of bottles lying around
         private WaterMesh _shape;
-        private MeshRenderer _plastic, _shine, _edge, _water, _surface;
-        private Mesh _waterMesh, _surfaceMesh, _edgeMesh;
+        private MeshRenderer _plastic, _shine, _edge, _water, _surface, _inside;
+        private Mesh _insideMesh, _waterMesh, _surfaceMesh, _edgeMesh;
         private EdgeMesh _outline;
         private Il2CppStructArray<Vector2> _edgeFacing;
         private Il2CppStructArray<Vector3> _wallPoints, _wallNormals, _surfacePoints, _surfaceNormals;
@@ -45,14 +54,13 @@ namespace Quench.Game
         private float _restTime, _lastShown = -1f;
         private bool _dressed, _hasWater, _partsOn;
 
-        internal static bool IsWater(Item item) => item != null && item.TemplateId.ToString() == WaterBottle;
-
         /// <summary>The bottle's own renderer under a hands or loot model, or null.</summary>
-        internal static MeshRenderer FindBody(GameObject root)
+        internal static MeshRenderer FindBody(GameObject root, Kind kind, Where where)
         {
+            string name = where == Where.Hands || kind.LooseBody == null ? kind.Body : kind.LooseBody;
             foreach (MeshRenderer renderer in root.GetComponentsInChildren<MeshRenderer>(true))
             {
-                if (renderer != null && renderer.name == BodyName)
+                if (renderer != null && renderer.name == name)
                 {
                     return renderer;
                 }
@@ -60,18 +68,28 @@ namespace Quench.Game
             return null;
         }
 
-        internal Bottle(GameObject root, Component owner, MeshRenderer body, Item item, bool hands)
+        internal Bottle(Kind kind, GameObject root, Component owner, MeshRenderer body, Item item, Where where)
         {
+            _kind = kind;
+            _sim = new WaterSim(kind.Cavity);
+            _level = new WaterLevel(kind.Motion);
+            _offset = where == Where.Hands ? default : new Vector3 { x = kind.LooseOffset.X, y = kind.LooseOffset.Y, z = kind.LooseOffset.Z };
+            _turned = where != Where.Hands && kind.LooseTurned;
             _root = root;
             _owner = owner;
             _body = body;
             _place = body.transform;
             _original = body.sharedMaterial;
             _drink = item.TryCast<FoodDrink>()?.FoodDrinkComponent;
-            _hands = hands;
+            _where = where;
+            _preview = where == Where.Inspected ? owner.TryCast<WeaponPreview>() : null;
         }
 
-        internal bool IsLoose => !_hands;
+        internal bool IsLoose => _where == Where.Loose;
+
+        internal bool InHands => _where == Where.Hands;
+
+        internal bool KindOn => _kind.On;
 
         internal bool OwnedBy(Component owner) => _owner != null && _owner.Pointer == owner.Pointer;
 
@@ -85,27 +103,65 @@ namespace Quench.Game
             }
             float useTime = drink.HealthEffectsComponent.UseTime, now = _drink.HpPercent / _drink.MaxResource;
             _level.Plan(now, amount, useTime);
-            QuenchPlugin.Logger.LogInfo("Drinking: " + now.ToString("P0") + " full, asked for " + amount.ToString("P0") + ", " + useTime + " s for a full bottle.");
+            _startedAt = Time.time;
+            QuenchPlugin.Logger.LogInfo(_kind.Name + ", drinking: " + now.ToString("P0") + " full, asked for " + amount.ToString("P0") + ", " + useTime + " s for a full bottle.");
         }
+
+        /// <summary>Seconds since it came into the hands.</summary>
+        internal float HeldFor => Time.time - _startedAt;
+
+        internal bool Refillable => !_kind.Motion.OneUse;
+
+        /// <summary>The player has stopped this drink already.</summary>
+        internal bool Stopping { get; set; }
+
+        /// <summary>The drink ends here. The game counts it in steps of 0.4 s, so the item is a little behind or ahead of the
+        /// water that shows.</summary>
+        /// <returns>What the item should be left with: whole units, no more than shows.</returns>
+        internal float Stop()
+        {
+            _level.Stop();
+            return Mathf.Floor(Mathf.Min(_drink.HpPercent, _level.Shown * _drink.MaxResource) + 0.01f);
+        }
+
+        internal bool Holds(Item item) => InHands && _drink != null && _drink.Item != null && _drink.Item.Pointer == item.Pointer;
 
         internal bool Owns(MeshRenderer body) => _body != null && _body.Pointer == body.Pointer;
 
         /// <summary>The hands or loot item that showed this model is finished with it: it is gone, or back in the game's pool.</summary>
-        internal bool Gone => _owner == null || _root == null || _body == null;
+        internal bool Gone => _owner == null || _root == null || _body == null
+            || (_where == Where.Inspected && (_preview == null || _preview._originalObject == null || _preview._originalObject.Pointer != _root.Pointer));
 
         /// <summary>Switched off for now (far loot is), and maybe on again later.</summary>
         internal bool Hidden => !_root.activeInHierarchy;
 
         internal void Update(Looks looks, Vector3 eye, float dt)
         {
+            if (_preview != null)
+            {
+                Camera camera = _preview.WeaponPreviewCamera;     // the inspect window has its own
+                eye = camera != null ? camera.transform.position : eye;
+            }
+
             Matrix4x4 place = _place.localToWorldMatrix;
+            place.m03 += place.m00 * _offset.x + place.m01 * _offset.y + place.m02 * _offset.z;
+            place.m13 += place.m10 * _offset.x + place.m11 * _offset.y + place.m12 * _offset.z;
+            place.m23 += place.m20 * _offset.x + place.m21 * _offset.y + place.m22 * _offset.z;
+
+            if (_turned)
+            {
+                // the shape's Y is the model's -Z, its Z the model's Y
+                (place.m01, place.m02) = (-place.m02, place.m01);
+                (place.m11, place.m12) = (-place.m12, place.m11);
+                (place.m21, place.m22) = (-place.m22, place.m21);
+            }
 
             // even while it isn't clear yet: a drink runs on a clock
             float most = _drink != null ? _drink.MaxResource : 0f;
             _level.Advance(most > 0f ? _drink.HpPercent / most : 1f, Unit(place.m02, place.m12, place.m22).Y, dt);
 
             bool wanted = _body.enabled && _body.gameObject.activeInHierarchy;
-            if (!_hands)
+            if (IsLoose)
             {
                 float x = place.m03 - eye.x, y = place.m13 - eye.y, z = place.m23 - eye.z;
                 wanted &= x * x + y * y + z * z < LooseRange * LooseRange;
@@ -113,21 +169,21 @@ namespace Quench.Game
 
             if (!_dressed)
             {
-                Looks.Dressing dressing = wanted ? looks.For(_original) : null;
+                Looks.Dressing dressing = wanted ? looks.For(_original, _kind) : null;
                 if (dressing == null)
                 {
                     return;
                 }
                 Dress(looks, dressing);
             }
-            else if (!wanted && !_hands)
+            else if (!wanted && !InHands)
             {
                 Undress();
                 return;
             }
 
             // a bottle lying about is hidden by its level of detail, which these parts aren't in
-            bool show = wanted && (_hands || _body.isVisible);
+            bool show = wanted && (!IsLoose || _body.isVisible);
             if (show != _partsOn)
             {
                 Show(show);
@@ -138,7 +194,10 @@ namespace Quench.Game
                 return;
             }
 
-            Outline(place, eye);
+            if (_outline != null)
+            {
+                Outline(place, eye);
+            }
             Move(place, dt);
         }
 
@@ -177,12 +236,12 @@ namespace Quench.Game
                 return;
             }
 
-            _sim.Advance(new Numerics.Vector3(place.m03, place.m13, place.m23), z, _level.Shown, dt, QuenchPlugin.Slosh.Value, _level.Pouring);
+            _sim.Advance(new Numerics.Vector3(place.m03, place.m13, place.m23) + z * _kind.Cavity.Middle, z, _level.Shown, dt, QuenchPlugin.Slosh.Value, _level.Pouring);
 
             Numerics.Vector3 up = new Numerics.Vector3(Numerics.Vector3.Dot(_sim.Up, x), Numerics.Vector3.Dot(_sim.Up, y), Numerics.Vector3.Dot(_sim.Up, z));
             up = Numerics.Vector3.Normalize(up);
             float amount = _level.Shown * FullPart;
-            bool water = amount > 0.004f && _shape.Build(up, Cavity.HeightFor(up, amount * Cavity.Volume), _sim.Wave);
+            bool water = amount > 0.004f && _shape.Build(up, _kind.Cavity.HeightFor(up, amount * _kind.Cavity.Volume), _sim.Wave);
             if (water != _hasWater)
             {
                 _hasWater = water;
@@ -198,24 +257,33 @@ namespace Quench.Game
         private void Dress(Looks looks, Looks.Dressing dressing)
         {
             RemoveParts();
-            _shape = new WaterMesh();
-            _plastic = Part("plastic", _body.GetComponent<MeshFilter>().sharedMesh, dressing.Plastic);
-            _shine = Part("shine", _body.GetComponent<MeshFilter>().sharedMesh, dressing.Shine);
-            _outline = new EdgeMesh();
-            _edgeMesh = NewMesh("Quench edge");
-            Il2CppStructArray<Vector3> points = new Il2CppStructArray<Vector3>(EdgeMesh.Points.Length), normals = new Il2CppStructArray<Vector3>(EdgeMesh.Points.Length);
-            MemoryMarshal.Cast<Numerics.Vector3, Vector3>(EdgeMesh.Points).CopyTo(points.AsSpan());
-            MemoryMarshal.Cast<Numerics.Vector3, Vector3>(EdgeMesh.Normals).CopyTo(normals.AsSpan());
-            _edgeFacing = new Il2CppStructArray<Vector2>(EdgeMesh.Points.Length);
-            _edgeMesh.vertices = points;
-            _edgeMesh.normals = normals;
-            _edgeMesh.uv = _edgeFacing;
-            _edgeMesh.triangles = new Il2CppStructArray<int>(EdgeMesh.Triangles);
-            _edge = Part("edge", _edgeMesh, looks.Edge);
+            _shape = new WaterMesh(_kind.Cavity);
+            _plastic = Part("plastic", _body.GetComponent<MeshFilter>().sharedMesh, dressing.Plastic, default);
+            _shine = Part("shine", _body.GetComponent<MeshFilter>().sharedMesh, dressing.Shine, default);
+            if (_kind.HasEdge)
+            {
+                _outline = new EdgeMesh(_kind.Cavity);
+                _edgeMesh = NewMesh("Quench edge");
+                Il2CppStructArray<Vector3> points = new Il2CppStructArray<Vector3>(_outline.Points.Length), normals = new Il2CppStructArray<Vector3>(_outline.Points.Length);
+                MemoryMarshal.Cast<Numerics.Vector3, Vector3>(_outline.Points).CopyTo(points.AsSpan());
+                MemoryMarshal.Cast<Numerics.Vector3, Vector3>(_outline.Normals).CopyTo(normals.AsSpan());
+                _edgeFacing = new Il2CppStructArray<Vector2>(_outline.Points.Length);
+                _edgeMesh.vertices = points;
+                _edgeMesh.normals = normals;
+                _edgeMesh.uv = _edgeFacing;
+                _edgeMesh.triangles = new Il2CppStructArray<int>(_outline.Triangles);
+                _edge = Part("edge", _edgeMesh, looks.Edge, _offset);
+            }
             _waterMesh = NewMesh("Quench water");
             _surfaceMesh = NewMesh("Quench surface");
-            _water = Part("water", _waterMesh, looks.Water);
-            _surface = Part("surface", _surfaceMesh, looks.Surface);
+            _water = Part("water", _waterMesh, looks.Water, _offset);
+            _surface = Part("surface", _surfaceMesh, looks.Surface, _offset);
+            if (_kind.HasInside)
+            {
+                _insideMesh = NewInside();
+                _inside = Part("inside", _insideMesh, dressing.Label, _offset);
+                _inside.receiveShadows = true;
+            }
 
             _wallPoints = new Il2CppStructArray<Vector3>(_shape.Wall.Length);
             _wallNormals = new Il2CppStructArray<Vector3>(_shape.WallNormals.Length);
@@ -249,13 +317,14 @@ namespace Quench.Game
             if (_waterMesh != null) UnityEngine.Object.Destroy(_waterMesh);
             if (_surfaceMesh != null) UnityEngine.Object.Destroy(_surfaceMesh);
             if (_edgeMesh != null) UnityEngine.Object.Destroy(_edgeMesh);
-            _waterMesh = _surfaceMesh = _edgeMesh = null;
+            if (_insideMesh != null) UnityEngine.Object.Destroy(_insideMesh);
+            _waterMesh = _surfaceMesh = _edgeMesh = _insideMesh = null;
             _outline = null;
             _edgeFacing = null;
             _shape = null;
             _wallPoints = _wallNormals = _surfacePoints = _surfaceNormals = null;
             _wallTriangles = _surfaceTriangles = null;
-            _plastic = _shine = _edge = _water = _surface = null;
+            _plastic = _shine = _edge = _water = _surface = _inside = null;
         }
 
         private void Show(bool on)
@@ -263,16 +332,22 @@ namespace Quench.Game
             _partsOn = on;
             _plastic.enabled = on;
             _shine.enabled = on;
-            _edge.enabled = on;
+            if (_edge != null) _edge.enabled = on;
             _water.enabled = on && _hasWater;
             _surface.enabled = on && _hasWater;
+            if (_inside != null) _inside.enabled = on;
         }
 
-        private MeshRenderer Part(string name, Mesh mesh, Material material)
+        private MeshRenderer Part(string name, Mesh mesh, Material material, Vector3 at)
         {
             GameObject part = new GameObject(PartPrefix + name);
             part.layer = _body.gameObject.layer;
             part.transform.SetParent(_place, false);
+            part.transform.localPosition = at;
+            if (_turned && mesh != _body.GetComponent<MeshFilter>().sharedMesh)
+            {
+                part.transform.localRotation = Quaternion.Euler(-90f, 0f, 0f);
+            }
             part.AddComponent<MeshFilter>().sharedMesh = mesh;
             MeshRenderer renderer = part.AddComponent<MeshRenderer>();
             renderer.sharedMaterial = material;
@@ -292,6 +367,25 @@ namespace Quench.Game
                     UnityEngine.Object.Destroy(child);
                 }
             }
+        }
+
+        private static Mesh NewInside()
+        {
+            int count = InsideMesh.Points.Length;
+            Il2CppStructArray<Vector3> points = new Il2CppStructArray<Vector3>(count), normals = new Il2CppStructArray<Vector3>(count);
+            Il2CppStructArray<Vector4> tangents = new Il2CppStructArray<Vector4>(count);
+            Il2CppStructArray<Vector2> uv = new Il2CppStructArray<Vector2>(count);
+            MemoryMarshal.Cast<Numerics.Vector3, Vector3>(InsideMesh.Points).CopyTo(points.AsSpan());
+            MemoryMarshal.Cast<Numerics.Vector3, Vector3>(InsideMesh.Normals).CopyTo(normals.AsSpan());
+            MemoryMarshal.Cast<Numerics.Vector4, Vector4>(InsideMesh.Tangents).CopyTo(tangents.AsSpan());
+            MemoryMarshal.Cast<Numerics.Vector2, Vector2>(InsideMesh.Uv).CopyTo(uv.AsSpan());
+            Mesh mesh = NewMesh("Quench inside");
+            mesh.vertices = points;
+            mesh.normals = normals;
+            mesh.tangents = tangents;
+            mesh.uv = uv;
+            mesh.triangles = new Il2CppStructArray<int>(InsideMesh.Triangles);
+            return mesh;
         }
 
         private static Mesh NewMesh(string name)

@@ -6,8 +6,8 @@ using UnityEngine;
 namespace Quench.Game
 {
     /// <summary>
-    /// The bottle's materials, all with the game's own shaders. The vanilla texture's alpha tells plastic (about 0.8) from
-    /// label, print and cap (0):
+    /// The bottles' materials, all with the game's own shaders. The water bottle's texture tells plastic (alpha about 0.8) from
+    /// label, print and cap (0); for the others a copy with such an alpha is made (<see cref="Kind.PlasticAt"/>):
     /// - label: the vanilla material with its cut-out on. That reads the green of the gloss map, so the gloss map is copied
     ///   once with the mask in its green;
     /// - plastic: Transparent/DepthZwrite with values like the game's own clear plastics (syringe, MP7 magazine window);
@@ -33,15 +33,26 @@ namespace Quench.Game
         /// <summary>What hangs on one vanilla material. The hands' bottle and the loose one each have their own.</summary>
         internal sealed class Dressing
         {
+            internal Kind Kind;
             internal Material Original, Label, Plastic, Shine;
             internal Texture2D Diffuse;
         }
 
+        /// <summary>What is made once of a kind's textures. One kind failing leaves the other clear.</summary>
+        private sealed class Skin
+        {
+            internal Kind Kind;
+            /// <summary>Colour only when the kind needs its own alpha.</summary>
+            internal Texture2D Mask, Colour;
+            internal float Asked = -1f;
+            internal bool Failed;
+        }
+
         private readonly List<Dressing> _dressings = new List<Dressing>();
-        private Texture2D _mask;
-        private float _asked = -1f;
-        private float _tint = -1f, _shine = -1f, _solid = -1f, _edge = -1f;
-        private bool _failed;
+        private readonly List<Skin> _skins = new List<Skin>();
+        private float _tint = -1f, _shine = -1f, _solid = -1f, _cloudy = -1f, _edge = -1f;
+        private float _tryAgainAt;
+        private bool _missingLogged;
 
         internal Material Water { get; private set; }
         internal Material Surface { get; private set; }
@@ -49,9 +60,19 @@ namespace Quench.Game
 
         /// <summary>The look for a bottle with this material, or null while there is none. The textures stream in, so it can
         /// take a moment the first time; until then, and if anything is missing, the bottle stays vanilla.</summary>
-        internal Dressing For(Material original)
+        internal Dressing For(Material original, Kind kind)
         {
-            if (_failed || original == null)
+            if (original == null || Time.realtimeSinceStartup < _tryAgainAt)
+            {
+                return null;
+            }
+
+            Skin skin = _skins.Find(known => known.Kind == kind);
+            if (skin == null)
+            {
+                _skins.Add(skin = new Skin { Kind = kind });
+            }
+            if (skin.Failed)
             {
                 return null;
             }
@@ -75,48 +96,49 @@ namespace Quench.Game
 
             try
             {
-                return Make(original);
+                return Make(original, skin);
             }
             catch (Exception e)
             {
-                Fail(e.ToString());
+                Fail(skin, e.ToString());
                 return null;
             }
         }
 
-        private Dressing Make(Material original)
+        private Dressing Make(Material original, Skin skin)
         {
             Texture2D diffuse = original.GetTexture(MainTex)?.TryCast<Texture2D>();
             Texture2D gloss = original.GetTexture(SpecMap)?.TryCast<Texture2D>();
             if (diffuse == null || gloss == null)
             {
-                Fail("the bottle's material has no colour or gloss texture (another mod's bottle?)");
+                Fail(skin, "the bottle's material has no colour or gloss texture (another mod's bottle?)");
                 return null;
             }
 
-            if (_mask == null)
+            if (skin.Mask == null)
             {
-                if (_asked < 0f)
+                if (skin.Asked < 0f)
                 {
-                    _asked = Time.realtimeSinceStartup;
+                    skin.Asked = Time.realtimeSinceStartup;
                 }
                 diffuse.requestedMipmapLevel = 0;
                 gloss.requestedMipmapLevel = 0;
                 bool loaded = diffuse.IsRequestedMipmapLevelLoaded() && gloss.IsRequestedMipmapLevelLoaded();
-                if (!loaded && Time.realtimeSinceStartup - _asked < MaxWait)
+                if (!loaded && Time.realtimeSinceStartup - skin.Asked < MaxWait)
                 {
                     return null;
                 }
 
-                _mask = MakeMask(diffuse, gloss, out float kept);
+                skin.Mask = MakeMask(diffuse, gloss, skin.Kind.PlasticAt, out skin.Colour, out float kept);
                 diffuse.ClearRequestedMipmapLevel();
                 gloss.ClearRequestedMipmapLevel();
-                if (kept < 0.1f || kept > 0.5f)
+                if (kept < skin.Kind.LeastKept || kept > skin.Kind.MostKept)
                 {
-                    Fail("the label could not be told from the plastic (" + kept.ToString("P0") + " of the texture is label, about 25% was expected)");
+                    Fail(skin, "the label could not be told from the plastic (" + kept.ToString("P0") + " of the texture is label, "
+                        + skin.Kind.LeastKept.ToString("P0") + " to " + skin.Kind.MostKept.ToString("P0") + " was expected)");
                     return null;
                 }
-                QuenchPlugin.Logger.LogInfo("Label mask made, " + _mask.width + "x" + _mask.height + ", " + kept.ToString("P0") + " label" + (loaded ? "." : ", from a texture that hadn't fully loaded."));
+                QuenchPlugin.Logger.LogInfo(skin.Kind.Name + ": label mask made, " + skin.Mask.width + "x" + skin.Mask.height + ", " + kept.ToString("P0") + " label" + (loaded ? "." : ", from a texture that hadn't fully loaded."));
             }
 
             Shader clear = Find("Transparent/DepthZwrite"), glass = Find("EFT/BumpedGlass");
@@ -138,20 +160,21 @@ namespace Quench.Game
             Surface.SetTexture(Cube, cube);
             Water.SetTexture(Cube, cube);
 
+            Texture2D colour = skin.Colour != null ? skin.Colour : diffuse;
             Material label = Keep(new Material(original));
-            label.SetTexture(SpecMap, _mask);
+            label.SetTexture(SpecMap, skin.Mask);
             label.SetFloat("_UseCutoff", 1f);
             label.SetFloat("_Cutoff", 0.21f);       // half way in the texture, as the shader reads it
             label.EnableKeyword("USE_CUTOFF");
 
             // the texture's alpha makes the label's part of this layer fully clear
             Material plastic = MakeClear(clear, 3004);
-            plastic.SetTexture(MainTex, diffuse);
+            plastic.SetTexture(MainTex, colour);
             plastic.SetTexture(BumpMap, original.GetTexture(BumpMap));
             plastic.SetTexture(Cube, cube);
 
             Material shine = Keep(new Material(glass));
-            shine.SetTexture(MainTex, diffuse);
+            shine.SetTexture(MainTex, colour);
             shine.SetTexture(BumpMap, original.GetTexture(BumpMap));
             shine.SetTexture(Cube, cube);
             shine.SetFloat("_Shininess", 0.6f);
@@ -163,10 +186,10 @@ namespace Quench.Game
             shine.SetColor(ReflectColor, Rgb(0.8f, 0.8f, 0.8f, 0.5f));
             shine.renderQueue = 3003;
 
-            Dressing made = new Dressing { Original = original, Label = label, Plastic = plastic, Shine = shine, Diffuse = diffuse };
+            Dressing made = new Dressing { Kind = skin.Kind, Original = original, Label = label, Plastic = plastic, Shine = shine, Diffuse = diffuse };
             _dressings.Add(made);
             _tint = _shine = _solid = _edge = -1f;       // the settings go on everything again
-            QuenchPlugin.Logger.LogInfo("Clear look made: cut-out " + label.IsKeywordEnabled("USE_CUTOFF") + ", clear shader " + clear.isSupported
+            QuenchPlugin.Logger.LogInfo(skin.Kind.Name + ": clear look made: cut-out " + label.IsKeywordEnabled("USE_CUTOFF") + ", clear shader " + clear.isSupported
                 + ", shine shader " + glass.isSupported + ", reflection " + (cube != null ? cube.name : "none") + ".");
             return made;
         }
@@ -190,20 +213,21 @@ namespace Quench.Game
         /// <summary>Puts changed settings on the materials.</summary>
         internal void Refresh()
         {
-            float tint = QuenchPlugin.Tint.Value, shine = QuenchPlugin.Shine.Value, solid = QuenchPlugin.Solid.Value, edge = QuenchPlugin.Edge.Value;
+            float tint = QuenchPlugin.Tint.Value, shine = QuenchPlugin.Shine.Value, solid = QuenchPlugin.Solid.Value, cloudy = QuenchPlugin.Cloudy.Value, edge = QuenchPlugin.Edge.Value;
             if (Water != null && tint != _tint)
             {
                 _tint = tint;
                 Water.SetColor(ColorId, Rgb(0.16f, 0.47f, 0.9f, tint));
                 Surface.SetColor(ColorId, Rgb(0.42f, 0.74f, 1f, Math.Min(1f, tint * 1.35f)));
             }
-            if (solid != _solid)
+            if (solid != _solid || cloudy != _cloudy)
             {
                 _solid = solid;
+                _cloudy = cloudy;
                 foreach (Dressing dressing in _dressings)
                 {
                     // the texture's own alpha is 0.8 on the plastic
-                    dressing.Plastic.SetColor(ColorId, Rgb(1.1f, 1.2f, 1.28f, Math.Min(1f, solid / 0.8f)));
+                    dressing.Plastic.SetColor(ColorId, dressing.Kind.Cloudy ? Rgb(1f, 1f, 1f, Math.Min(1.25f, cloudy / 0.8f)) : Rgb(1.1f, 1.2f, 1.28f, Math.Min(1f, solid / 0.8f)));
                 }
             }
             if (Edge != null && edge != _edge)
@@ -216,7 +240,7 @@ namespace Quench.Game
                 _shine = shine;
                 foreach (Dressing dressing in _dressings)
                 {
-                    dressing.Shine.SetFloat(Specular, 1.1f * shine);
+                    dressing.Shine.SetFloat(Specular, (dressing.Kind.Cloudy ? 0.4f : 1.1f) * shine);
                 }
             }
         }
@@ -242,7 +266,7 @@ namespace Quench.Game
         }
 
         /// <summary>The gloss map, with the parts to keep in its green: 1 for label, print and cap, 0 for clear plastic.</summary>
-        private static Texture2D MakeMask(Texture2D diffuse, Texture2D gloss, out float kept)
+        private static Texture2D MakeMask(Texture2D diffuse, Texture2D gloss, Kind.Plastic plasticAt, out Texture2D withAlpha, out float kept)
         {
             int width = diffuse.width, height = diffuse.height;
             Texture2D colour = Read(diffuse, width, height), spec = Read(gloss, width, height);
@@ -251,7 +275,18 @@ namespace Quench.Game
             int labels = 0;
             for (int i = 0; i < to.Length; i++)
             {
-                int clear = Math.Min(255, from[i].a * 255 / 205);
+                int clear;
+                if (plasticAt != null)
+                {
+                    Color32 seen = from[i];
+                    clear = plasticAt((i % width + 0.5f) / width, (i / width + 0.5f) / height, seen);
+                    seen.a = (byte)(clear * 205 / 255);     // what the water bottle's plastic has
+                    from[i] = seen;
+                }
+                else
+                {
+                    clear = Math.Min(255, from[i].a * 255 / 205);
+                }
                 Color32 pixel = to[i];
                 pixel.g = (byte)(255 - clear);
                 labels += clear < 128 ? 1 : 0;
@@ -260,13 +295,20 @@ namespace Quench.Game
 
             kept = labels / (float)to.Length;
 
-            Texture2D mask = Keep(new Texture2D(width, height, TextureFormat.RGBA32, true));
-            mask.name = "Quench mask";
-            mask.SetPixels32(pixels);
-            mask.Apply(true, true);
+            Texture2D mask = NewTexture("Quench mask", pixels, width, height);
+            withAlpha = plasticAt != null ? NewTexture("Quench colour", alphas, width, height) : null;
             Destroy(colour);
             Destroy(spec);
             return mask;
+        }
+
+        private static Texture2D NewTexture(string name, Il2CppStructArray<Color32> pixels, int width, int height)
+        {
+            Texture2D made = Keep(new Texture2D(width, height, TextureFormat.RGBA32, true));
+            made.name = name;
+            made.SetPixels32(pixels);
+            made.Apply(true, true);
+            return made;
         }
 
         /// <summary>The game's textures can't be read directly: draw them, and read that.</summary>
@@ -295,15 +337,21 @@ namespace Quench.Game
             Shader shader = Shader.Find(name);
             if (shader == null)
             {
-                Fail("the game's shader " + name + " isn't loaded");
+                // in the menu it may only come later
+                _tryAgainAt = Time.realtimeSinceStartup + 3f;
+                if (!_missingLogged)
+                {
+                    _missingLogged = true;
+                    QuenchPlugin.Logger.LogWarning("Bottles stay as the game has them until the game's shader " + name + " is loaded.");
+                }
             }
             return shader;
         }
 
-        private void Fail(string why)
+        private static void Fail(Skin skin, string why)
         {
-            _failed = true;
-            QuenchPlugin.Logger.LogError("Water bottles stay as the game has them: " + why);
+            skin.Failed = true;
+            QuenchPlugin.Logger.LogError(skin.Kind.Name + " stays as the game has it: " + why);
         }
 
         /// <summary>Scene changes unload what only a plugin holds on to.</summary>

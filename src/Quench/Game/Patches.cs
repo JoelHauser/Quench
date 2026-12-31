@@ -4,8 +4,10 @@ using System.Reflection;
 using EFT;
 using EFT.Interactive;
 using EFT.InventoryLogic;
+using EFT.UI.WeaponModding;
 using HarmonyLib;
 using SPTushonka.Reflection.Patching;
+using UnityEngine;
 
 namespace Quench.Game
 {
@@ -25,9 +27,10 @@ namespace Quench.Game
             try
             {
                 Item item = __instance.Item;
-                if (Bottle.IsWater(item) && __instance._controllerObject != null)
+                Kind kind = Kind.Of(item);
+                if (kind != null && __instance._controllerObject != null)
                 {
-                    QuenchPlugin.Driver.Add(__instance._controllerObject, __instance, item, true);
+                    QuenchPlugin.Driver.Add(kind, __instance._controllerObject, __instance, item, Where.Hands);
                     QuenchPlugin.Driver.Drink(__instance, item, __instance._amount);
                 }
             }
@@ -55,14 +58,44 @@ namespace Quench.Game
         {
             try
             {
-                if (Bottle.IsWater(item))
+                Kind kind = Kind.Of(item);
+                if (kind != null)
                 {
-                    QuenchPlugin.Driver.Add(__instance.gameObject, __instance, item, false);
+                    QuenchPlugin.Driver.Add(kind, __instance.gameObject, __instance, item, Where.Loose);
                 }
             }
             catch (Exception e)
             {
                 QuenchPlugin.Logger.LogError("Could not make a bottle in the world clear: " + e);
+            }
+        }
+    }
+
+    /// <summary>The inspect window has put an item's model in front of its camera.</summary>
+    internal sealed class InspectPatch : ModulePatch
+    {
+        internal InspectPatch() : base(QuenchPlugin.PluginGuid)
+        {
+        }
+
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.DeclaredMethod(typeof(WeaponPreview), nameof(WeaponPreview.PositionGameObject));
+
+        [PatchPostfix]
+        private static void Postfix(WeaponPreview __instance, GameObject itemGameObject)
+        {
+            try
+            {
+                Item item = __instance._currentItem;
+                Kind kind = Kind.Of(item);
+                if (kind != null && itemGameObject != null)
+                {
+                    QuenchPlugin.Driver.Add(kind, itemGameObject, __instance, item, Where.Inspected);
+                }
+            }
+            catch (Exception e)
+            {
+                QuenchPlugin.Logger.LogError("Could not make the inspected bottle clear: " + e);
             }
         }
     }

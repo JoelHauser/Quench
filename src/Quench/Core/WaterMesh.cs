@@ -15,18 +15,17 @@ namespace Quench.Core
         /// <summary>Tipped and nearly empty, the water lies in two puddles: one in the shoulder, one in the neck.</summary>
         private const int MaxPuddles = 4;
 
-        private static readonly Vector3[] Points;
-        private static readonly Vector3[] Outward;
-        private static readonly int[] Faces;
+        private readonly Cavity _cavity;
+        private readonly Vector3[] Points;
+        private readonly Vector3[] Outward;
+        private readonly int[] Faces;
 
-        internal static readonly int WallVertices;
-        internal static readonly int WallIndices;
         internal const int SurfaceVertices = 2 * (MaxPuddles + MaxRim * SurfaceRings);
         internal const int SurfaceIndices = 2 * 3 * MaxRim * (2 * SurfaceRings - 1);
 
-        internal readonly Vector3[] Wall = new Vector3[WallVertices];
-        internal readonly Vector3[] WallNormals = new Vector3[WallVertices];
-        internal readonly int[] WallTriangles = new int[WallIndices];
+        internal readonly Vector3[] Wall;
+        internal readonly Vector3[] WallNormals;
+        internal readonly int[] WallTriangles;
         internal readonly Vector3[] Surface = new Vector3[SurfaceVertices];
         internal readonly Vector3[] SurfaceNormals = new Vector3[SurfaceVertices];
         internal readonly int[] SurfaceTriangles = new int[SurfaceIndices];
@@ -34,7 +33,7 @@ namespace Quench.Core
         internal int WallIndexCount { get; private set; }
         internal int SurfaceIndexCount { get; private set; }
 
-        private readonly float[] _over = new float[WallVertices];
+        private readonly float[] _over;
         // the cut points, each once, with the two it is joined to
         private readonly Dictionary<long, int> _cuts = new Dictionary<long, int>(MaxRim);
         private readonly Vector3[] _cut = new Vector3[MaxRim];
@@ -47,28 +46,31 @@ namespace Quench.Core
         private Vector3 _up, _side, _other, _wave, _middle;
         private float _height, _waveSize;
 
-        static WaterMesh()
+        internal WaterMesh(Cavity cavity)
         {
-            int rings = Cavity.Rings;
+            _cavity = cavity;
+            int rings = cavity.Rings;
             Points = new Vector3[rings * Segments + 2];
             Outward = new Vector3[Points.Length];
             for (int i = 0; i < rings; i++)
             {
                 int a = Math.Max(0, i - 1), b = Math.Min(rings - 1, i + 1);
-                float dz = Cavity.RingZ(b) - Cavity.RingZ(a), dr = Cavity.RingRadius(b) - Cavity.RingRadius(a);
+                float dz = cavity.RingZ(b) - cavity.RingZ(a), dr = cavity.RingRadius(b) - cavity.RingRadius(a);
                 for (int s = 0; s < Segments; s++)
                 {
                     float angle = MathF.Tau * s / Segments;
                     float cos = MathF.Cos(angle), sin = MathF.Sin(angle);
-                    Points[i * Segments + s] = new Vector3(cos * Cavity.RingRadius(i), sin * Cavity.RingRadius(i), Cavity.RingZ(i));
-                    Outward[i * Segments + s] = Vector3.Normalize(new Vector3(cos * dz, sin * dz, -dr));
+                    Points[i * Segments + s] = cavity.RingPoint(i, angle);
+                    const float step = MathF.Tau / Segments;
+                    Outward[i * Segments + s] = Vector3.Normalize(cavity.Round ? new Vector3(cos * dz, sin * dz, -dr)
+                        : Vector3.Cross(cavity.RingPoint(i, angle + step) - cavity.RingPoint(i, angle - step), cavity.RingPoint(b, angle) - cavity.RingPoint(a, angle)));
                 }
             }
 
             int bottom = rings * Segments, top = bottom + 1;
-            Points[bottom] = new Vector3(0f, 0f, Cavity.Bottom);
+            Points[bottom] = new Vector3(0f, cavity.Axis, cavity.Bottom);
             Outward[bottom] = -Vector3.UnitZ;
-            Points[top] = new Vector3(0f, 0f, Cavity.Mouth);
+            Points[top] = new Vector3(0f, cavity.Axis, cavity.Mouth);
             Outward[top] = Vector3.UnitZ;
 
             // cross(b - a, c - a) points outwards: that is the side Unity draws
@@ -88,8 +90,10 @@ namespace Quench.Core
                 Faces[n++] = top; Faces[n++] = last + s; Faces[n++] = last + next;
             }
 
-            WallVertices = Points.Length + MaxRim;
-            WallIndices = Faces.Length * 2;
+            Wall = new Vector3[Points.Length + MaxRim];
+            WallNormals = new Vector3[Wall.Length];
+            WallTriangles = new int[Faces.Length * 2];
+            _over = new float[Wall.Length];
         }
 
         /// <param name="up">Surface normal in the bottle's space, unit length.</param>
@@ -105,7 +109,7 @@ namespace Quench.Core
             _wave = wave;
             // the standing waves are those of a round surface: fade them as the bottle lies down and it gets long
             _waveSize = Math.Clamp((up.Z * up.Z - 0.5f) * 2f, 0f, 1f);
-            _middle = MathF.Abs(up.Z) > 0.5f ? new Vector3(0f, 0f, height / up.Z) : Vector3.Zero;
+            _middle = MathF.Abs(up.Z) > 0.5f ? new Vector3(0f, _cavity.Axis, (height - up.Y * _cavity.Axis) / up.Z) : Vector3.Zero;
 
             Array.Copy(Points, Wall, Points.Length);
             Array.Copy(Outward, WallNormals, Points.Length);
@@ -139,7 +143,7 @@ namespace Quench.Core
             }
 
             Vector3 from = p - _middle;
-            float a = Vector3.Dot(from, _side) / Cavity.BodyRadius, b = Vector3.Dot(from, _other) / Cavity.BodyRadius;
+            float a = Vector3.Dot(from, _side) / _cavity.BodyRadius, b = Vector3.Dot(from, _other) / _cavity.BodyRadius;
             float square = a * a + b * b;
             float shrink = square > 1f ? 1f / square : 1f;      // no growing past the rim
             return (_wave.X * (1f - 2f * MathF.Min(square, 1f)) + (_wave.Y * (a * a - b * b) + _wave.Z * 2f * a * b) * shrink) * _waveSize;
